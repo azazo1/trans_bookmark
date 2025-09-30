@@ -1,6 +1,6 @@
-use qpdf::{QPdf, QPdfDictionary, QPdfObject, QPdfObjectLike};
+use qpdf::{QPdf, QPdfArray, QPdfDictionary, QPdfObject, QPdfObjectLike};
 use std::path::Path;
-use tracing::warn;
+use tracing::{error, warn};
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -13,6 +13,21 @@ pub enum OutputMode<'a> {
     OutputFile(&'a str),
     /// 在返回值中提供返回的 buffer.
     OutputBuf,
+}
+
+trait GetInMap: Sized {
+    fn get_map(&self, key: &str) -> Option<QPdfDictionary>;
+    fn get_array(&self, key: &str) -> Option<QPdfArray>;
+}
+
+impl GetInMap for QPdfDictionary {
+    fn get_map(&self, key: &str) -> Option<QPdfDictionary> {
+        self.get(key).map(Into::into)
+    }
+
+    fn get_array(&self, key: &str) -> Option<QPdfArray> {
+        self.get(key).map(Into::into)
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -52,7 +67,60 @@ fn get_index_of_page(pdf: &QPdf, page_id: ObjectId) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-fn get_page_id_from
+fn find_names_array(name_node: &QPdfDictionary, name_dest: &str) -> Option<ObjectId> {
+    let Some(names) = name_node.get_array("/Names") else {
+        return None;
+    };
+    let Some((_, val)) = names
+        .iter()
+        .step_by(2)
+        .zip(names.iter().skip(1).step_by(2))
+        .find(|(key, _)| key.as_string() == name_dest)
+    else {
+        return None;
+    };
+    Some(val.into())
+}
+
+fn get_page_id_by_name_dist_in_name_node(
+    name_node: QPdfDictionary,
+    name_dest: &str,
+) -> Option<ObjectId> {
+    if let Some(val) = find_names_array(&name_node, name_dest) {
+        return Some(val);
+    }
+    if let Some(limits) = name_node.get_array("/Limits") {
+        let lower_bound = limits.get(0).unwrap().as_string();
+        let upper_bound = limits.get(1).unwrap().as_string();
+        if name_dest < lower_bound.as_str() || upper_bound.as_str() < name_dest {
+            return None;
+        }
+    }
+    for kid in name_node.get_array("/Kids").unwrap().iter() {
+        if let Some(val) = get_page_id_by_name_dist_in_name_node(kid.into(), name_dest) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn get_page_id_by_name_dest(pdf: &QPdf, name_dest: &str) -> Option<ObjectId> {
+    let names: QPdfDictionary = pdf.get_root().unwrap().get("/Names").unwrap().into();
+    let dests = names.get_map("/Dests").unwrap();
+    if let Some(limits) = names.get_array("/Limits") {
+        let lower_bound = limits.get(0).unwrap().as_string();
+        let upper_bound = limits.get(1).unwrap().as_string();
+        if name_dest < lower_bound.as_str() || upper_bound.as_str() < name_dest {
+            return None;
+        }
+    }
+    for kid in dests.get_array("/Kids").unwrap().iter() {
+        if let Some(val) = get_page_id_by_name_dist_in_name_node(kid.into(), name_dest) {
+            return Some(val);
+        }
+    }
+    None
+}
 
 pub fn print_bookmark_node(node: &QPdfDictionary, indent: usize) {
     let obj = node;
@@ -86,6 +154,15 @@ pub fn print_bookmark_node(node: &QPdfDictionary, indent: usize) {
             _ => format!("{:?}", value),
         };
         println!("{}{key}({val_type}): {}", " ".repeat(indent), value);
+    }
+    if let Some(dest) = obj.get("/Dest") {
+        if let Some(page_id) = get_page_id_by_name_dest(&pdf, dest.as_string().as_str()) {
+            if let Some(page_idx) = get_index_of_page(&pdf, page_id) {
+                println!("{}page: {}", " ".repeat(indent), page_idx);
+            } else {
+                println!("{}page: {:?}", " ".repeat(indent), page_id);
+            }
+        }
     }
     println!("{}---", " ".repeat(indent));
     let Some(first_id) = obj.get("/First") else {
