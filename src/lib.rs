@@ -58,13 +58,28 @@ impl From<&QPdfObject> for ObjectId {
     }
 }
 
-fn get_index_of_page(pdf: &QPdf, page_id: ObjectId) -> Option<usize> {
-    let pages = pdf.get_pages().unwrap();
-    pages
-        .iter()
-        .enumerate()
-        .find(|(i, x)| x.get_id() == page_id.id && x.get_generation() == page_id.generation)
-        .map(|(i, _)| i)
+fn get_index_of_page(
+    pdf: &QPdf,
+    page_id: ObjectId,
+    cache: &mut Option<Vec<QPdfDictionary>>,
+) -> Option<usize> {
+    if cache.is_none() {
+        let Ok(pages) = pdf.get_pages() else {
+            return None;
+        };
+        *cache = Some(pages);
+    }
+
+    cache
+        .as_ref()
+        .map(|pages| {
+            pages
+                .iter()
+                .enumerate()
+                .find(|(_, x)| x.get_id() == page_id.id && x.get_generation() == page_id.generation)
+                .map(|(i, _)| i)
+        })
+        .flatten()
 }
 
 fn find_names_array(name_node: &QPdfDictionary, name_dest: &str) -> Option<ObjectId> {
@@ -79,6 +94,7 @@ fn find_names_array(name_node: &QPdfDictionary, name_dest: &str) -> Option<Objec
     else {
         return None;
     };
+    // 这里对应的是 action dictionary 的引用 id, 也有可能获取的 val 不是 action dictionary 的引用, 而是直接的数组形式命名目的地, 我这里省略了这一情况.
     Some(val.into())
 }
 
@@ -122,7 +138,11 @@ fn get_page_id_by_name_dest(pdf: &QPdf, name_dest: &str) -> Option<ObjectId> {
     None
 }
 
-pub fn print_bookmark_node(node: &QPdfDictionary, indent: usize) {
+pub fn print_bookmark_node(
+    node: &QPdfDictionary,
+    indent: usize,
+    page_cache: &mut Option<Vec<QPdfDictionary>>,
+) {
     let obj = node;
     let pdf = node.owner();
     println!(
@@ -155,12 +175,19 @@ pub fn print_bookmark_node(node: &QPdfDictionary, indent: usize) {
         };
         println!("{}{key}({val_type}): {}", " ".repeat(indent), value);
     }
+    // 获取书签对应的页码
     if let Some(dest) = obj.get("/Dest") {
-        if let Some(page_id) = get_page_id_by_name_dest(&pdf, dest.as_string().as_str()) {
-            if let Some(page_idx) = get_index_of_page(&pdf, page_id) {
-                println!("{}page: {}", " ".repeat(indent), page_idx);
-            } else {
-                println!("{}page: {:?}", " ".repeat(indent), page_id);
+        if let Some(dest_id) = get_page_id_by_name_dest(&pdf, dest.as_string().as_str()) {
+            if let Some(dest_obj) = pdf.get_object_by_id(dest_id.id, dest_id.generation) {
+                let dest_obj: QPdfDictionary = dest_obj.into();
+                let dest_arr = dest_obj.get_array("/D").unwrap();
+                if let Some(page_idx) =
+                    get_index_of_page(&pdf, dest_arr.get(0).unwrap().into(), page_cache)
+                {
+                    println!("{}page: {}", " ".repeat(indent), page_idx + 1);
+                } else {
+                    println!("{}page: {:?}", " ".repeat(indent), dest_id);
+                }
             }
         }
     }
@@ -181,7 +208,7 @@ pub fn print_bookmark_node(node: &QPdfDictionary, indent: usize) {
             continue;
         };
         let obj = obj.into();
-        print_bookmark_node(&obj, indent + 4);
+        print_bookmark_node(&obj, indent + 4, page_cache);
         if cur_id == last_id {
             break;
         }
@@ -198,6 +225,7 @@ pub fn print_bookmark(file: impl AsRef<Path>) -> Result<(), Error> {
     let root = pdf.get_root().unwrap();
     let outline = root.get("/Outlines").unwrap();
     let outline: QPdfDictionary = outline.into();
-    print_bookmark_node(&outline, 0);
+    let mut page_cache = None;
+    print_bookmark_node(&outline, 0, &mut page_cache);
     Ok(())
 }
